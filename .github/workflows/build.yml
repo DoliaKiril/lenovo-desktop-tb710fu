@@ -30,7 +30,7 @@ concurrency:
 jobs:
   build-apk:
     name: Build Signed ARM64 APK (TB710FU)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     env:
@@ -958,6 +958,7 @@ jobs:
             upstream/app/src/main/assets/linuxfs/libddnatv-hook.so \
             aarch64-linux-gnu-gcc
           file upstream/app/src/main/assets/linuxfs/libddnatv-hook.so
+          aarch64-linux-gnu-nm -D upstream/app/src/main/assets/linuxfs/libddnatv-hook.so | grep -E 'posix_spawn_file_actions_add(open|chdir_np)'
 
       - name: Build release APK with Gradle
         working-directory: upstream
