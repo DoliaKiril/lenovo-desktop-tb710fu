@@ -304,6 +304,12 @@ jobs:
           )
           replace_once(
               gradle,
+              '        versionCode 21',
+              '        versionCode 22',
+              "app/build.gradle: bump versionCode for in-place update",
+          )
+          replace_once(
+              gradle,
               '        if (ciBuild && !unitTestsOnly) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")',
               '        def packPinsFile = file(\'build/pack-pins.json\')\n'
               '        def packPins = packPinsFile.isFile() ? new groovy.json.JsonSlurper().parse(packPinsFile) : [:]\n'
@@ -352,6 +358,36 @@ jobs:
                   "        applicationId 'com.droiddeck.shortcuts'",
                   f"        applicationId (rootProject.findProperty('shortcutsAppId') ?: '{app_id}.shortcuts')",
                   "shortcuts/build.gradle: parameterize shortcuts applicationId",
+              )
+          relay_java = repo / "shortcuts/src/protocol/java/com/droiddeck/shortcuts/Relay.java"
+          if relay_java.is_file():
+              replace_once(
+                  relay_java,
+                  '    public static final String PACKAGE = "com.droiddeck.shortcuts";\n'
+                  '    public static final String SERVICE = PACKAGE + ".ShortcutsService";\n'
+                  '    public static final String ACTION = "com.droiddeck.shortcuts.RELAY";',
+                  f'    public static final String PACKAGE = "{app_id}.shortcuts";\n'
+                  '    public static final String SERVICE = "com.droiddeck.shortcuts.ShortcutsService";\n'
+                  f'    public static final String ACTION = "{app_id}.shortcuts.RELAY";',
+                  "Relay.java: match parameterized shortcuts PACKAGE/SERVICE/ACTION",
+              )
+          shortcuts_manifest = repo / "shortcuts/src/main/AndroidManifest.xml"
+          if shortcuts_manifest.is_file():
+              replace_once(
+                  shortcuts_manifest,
+                  '<action android:name="com.droiddeck.shortcuts.RELAY" />',
+                  f'<action android:name="{app_id}.shortcuts.RELAY" />',
+                  "shortcuts/AndroidManifest.xml: match parameterized RELAY action",
+              )
+          shortcuts_strings = repo / "shortcuts/src/main/res/values/strings.xml"
+          if shortcuts_strings.is_file():
+              replace_once(
+                  shortcuts_strings,
+                  '    <string name="app_name">DroidDeck system keys</string>\n'
+                  '    <string name="service_name">DroidDeck system keys</string>',
+                  f'    <string name="app_name">{escaped_name} system keys</string>\n'
+                  f'    <string name="service_name">{escaped_name} system keys</string>',
+                  "shortcuts/strings.xml: label companion Accessibility service",
               )
 
           (repo / "NOTICE").write_text(
@@ -442,7 +478,10 @@ jobs:
 
               class DexTouchpadState {
                   private var savedButtonState = 0
-                  private var onTap = false
+                  private var pendingTap = false
+                  private var downX = 0f
+                  private var downY = 0f
+                  private var downTime = 0L
                   private var dragging = false
                   private var scrolling = false
                   private var lastScrollX = 0f
@@ -488,13 +527,13 @@ jobs:
                       onButton: (btn: Int, down: Boolean) -> Unit,
                       onScrollEnd: () -> Unit,
                   ) {
-                      if (onTap || dragging) {
+                      if (dragging) {
                           onButton(PointerGestures.BTN_LEFT, false)
                       }
                       if (scrolling) {
                           onScrollEnd()
                       }
-                      onTap = false
+                      pendingTap = false
                       dragging = false
                       scrolling = false
                       pinching = false
@@ -502,7 +541,9 @@ jobs:
                   }
 
                   /**
-                   * Handles a SOURCE_MOUSE + TOOL_TYPE_FINGER event using termux-x11's DexListener logic.
+                   * Handles a SOURCE_MOUSE + TOOL_TYPE_FINGER event using termux-x11's DexListener logic,
+                   * with deferred tap-to-click so Android 16 / ZUI late-classified 2-finger scrolls never
+                   * accidentally press LMB or jerk the cursor.
                    */
                   fun onTouchpadEvent(
                       e: MotionEvent,
@@ -513,8 +554,17 @@ jobs:
                       onWheel: (steps: Int, horizontal: Boolean) -> Unit,
                       onZoomSteps: (steps: Int) -> Unit,
                   ): Boolean {
-                      // 1. Pinch-to-zoom -> safe Ctrl + Wheel fallback
+                      // 1. Pinch-to-zoom -> safe Ctrl + Wheel fallback (may start on ACTION_MOVE)
                       if (isPinchEvent(e)) {
+                          if (dragging) {
+                              dragging = false
+                              onButton(PointerGestures.BTN_LEFT, false)
+                          }
+                          if (scrolling) {
+                              scrolling = false
+                              onScrollEnd()
+                          }
+                          pendingTap = false
                           when (e.actionMasked) {
                               MotionEvent.ACTION_DOWN -> {
                                   pinching = true
@@ -548,13 +598,14 @@ jobs:
                               return true
                           }
                           MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                              onMove(e.x, e.y)
-                              onTap = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                              pendingTap = false
                               dragging = false
+                              onMove(e.x, e.y)
                               syncButtons(e, onButton)
                               return true
                           }
                           MotionEvent.ACTION_SCROLL -> {
+                              pendingTap = false
                               val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
                               val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
                               if (v != 0f) onWheel(-Math.round(v), false)
@@ -564,22 +615,47 @@ jobs:
                           MotionEvent.ACTION_DOWN -> {
                               val btnHandled = syncButtons(e, onButton)
                               if (isScrollingEvent(e)) {
+                                  pendingTap = false
                                   scrolling = true
                                   lastScrollX = e.x
                                   lastScrollY = e.y
                               } else if (hasFlags(e, FLAG_DEX_DRAG)) {
+                                  pendingTap = false
                                   onMove(e.x, e.y)
                                   dragging = true
                                   onButton(PointerGestures.BTN_LEFT, true)
-                              } else if (!btnHandled) {
-                                  onMove(e.x, e.y)
-                                  onTap = true
-                                  onButton(PointerGestures.BTN_LEFT, true)
+                              } else if (!btnHandled && savedButtonState == 0) {
+                                  // Defer LMB press until ACTION_UP so late-classified 2-finger
+                                  // swipes on Android 16 / Lenovo ZUI never start a drag.
+                                  pendingTap = true
+                                  downX = e.x
+                                  downY = e.y
+                                  downTime = e.eventTime
                               }
                               return true
                           }
                           MotionEvent.ACTION_MOVE -> {
-                              if (scrolling && isScrollingEvent(e)) {
+                              if (isScrollingEvent(e)) {
+                                  pendingTap = false
+                                  if (dragging) {
+                                      dragging = false
+                                      onButton(PointerGestures.BTN_LEFT, false)
+                                  }
+                                  if (!scrolling) {
+                                      scrolling = true
+                                      lastScrollX = e.x
+                                      lastScrollY = e.y
+                                  } else {
+                                      val dx = lastScrollX - e.x
+                                      val dy = lastScrollY - e.y
+                                      lastScrollX = e.x
+                                      lastScrollY = e.y
+                                      if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
+                                          onScroll(dx, dy)
+                                      }
+                                  }
+                              } else if (scrolling) {
+                                  // Stay in scroll mode until ACTION_UP even if a frame drops classification
                                   val dx = lastScrollX - e.x
                                   val dy = lastScrollY - e.y
                                   lastScrollX = e.x
@@ -587,22 +663,39 @@ jobs:
                                   if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
                                       onScroll(dx, dy)
                                   }
-                              } else if ((dragging && hasFlags(e, FLAG_DEX_DRAG)) || onTap || savedButtonState != 0) {
+                              } else if (hasFlags(e, FLAG_DEX_DRAG)) {
+                                  pendingTap = false
+                                  if (!dragging) {
+                                      dragging = true
+                                      onButton(PointerGestures.BTN_LEFT, true)
+                                  }
                                   onMove(e.x, e.y)
+                              } else if (dragging || savedButtonState != 0) {
+                                  onMove(e.x, e.y)
+                              } else if (pendingTap && (abs(e.x - downX) > 24f || abs(e.y - downY) > 24f)) {
+                                  // Moved too far without button or drag flag: likely an unclassified swipe, not a tap
+                                  pendingTap = false
                               }
                               return true
                           }
                           MotionEvent.ACTION_UP -> {
                               val btnHandled = syncButtons(e, onButton)
-                              if (scrolling) {
+                              if (pinching) {
+                                  pinching = false
+                                  lastPinchScale = 1f
+                              } else if (scrolling) {
                                   scrolling = false
                                   onScrollEnd()
                               } else if (dragging) {
                                   dragging = false
                                   onButton(PointerGestures.BTN_LEFT, false)
-                              } else if (!btnHandled && onTap) {
-                                  onTap = false
-                                  onButton(PointerGestures.BTN_LEFT, false)
+                              } else if (!btnHandled && pendingTap) {
+                                  pendingTap = false
+                                  if (e.eventTime - downTime <= 450L && abs(e.x - downX) <= 24f && abs(e.y - downY) <= 24f) {
+                                      onMove(e.x, e.y)
+                                      onButton(PointerGestures.BTN_LEFT, true)
+                                      onButton(PointerGestures.BTN_LEFT, false)
+                                  }
                               }
                               return true
                           }
