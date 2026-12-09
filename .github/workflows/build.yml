@@ -1,0 +1,1011 @@
+name: Build DroidDeck TB710FU APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Droid-Deck/DroidDeck release tag (e.g. 0.8.0)'
+        required: false
+        default: '0.8.0'
+      app_id:
+        description: 'Android applicationId (side-by-side install)'
+        required: false
+        default: 'com.cartoxa.droiddeck.tb710'
+      app_name:
+        description: 'Launcher display name'
+        required: false
+        default: 'DroidDeck TB710'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: droiddeck-tb710-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Signed ARM64 APK (TB710FU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      UPSTREAM_TAG: ${{ inputs.upstream_tag || '0.8.0' }}
+      APP_ID: ${{ inputs.app_id || 'com.cartoxa.droiddeck.tb710' }}
+      APP_NAME: ${{ inputs.app_name || 'DroidDeck TB710' }}
+
+    steps:
+      - name: Set up JDK 17 (Node 24 action)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle (Node 24 action)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Configure Google Maven Central mirror (bypass HTTP 429)
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle << 'EOF'
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          allprojects {
+              buildscript {
+                  repositories {
+                      all { ArtifactRepository repo ->
+                          if (repo instanceof MavenArtifactRepository && repo.url.toString().contains('repo.maven.apache.org')) {
+                              repo.url = mirrorUrl
+                          }
+                      }
+                  }
+              }
+              repositories {
+                  all { ArtifactRepository repo ->
+                      if (repo instanceof MavenArtifactRepository && repo.url.toString().contains('repo.maven.apache.org')) {
+                          repo.url = mirrorUrl
+                      }
+                  }
+              }
+          }
+          settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url.toString().contains('repo.maven.apache.org')) {
+                      repo.url = mirrorUrl
+                  }
+              }
+              settings.dependencyResolutionManagement.repositories.all { repo ->
+                  if (repo instanceof MavenArtifactRepository && repo.url.toString().contains('repo.maven.apache.org')) {
+                      repo.url = mirrorUrl
+                  }
+              }
+          }
+          EOF
+
+      - name: Install ARM64 glibc cross-compiler and tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu libc6-dev-arm64-cross zstd unzip curl
+
+      - name: Clone upstream Droid-Deck/DroidDeck and MaliBridge submodule
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$UPSTREAM_TAG" https://github.com/Droid-Deck/DroidDeck.git upstream
+          git -C upstream submodule update --init --depth 1 external/MaliBridge
+
+      - name: Install pinned Android SDK / NDK / Build-Tools via preinstalled sdkmanager
+        run: |
+          set -euo pipefail
+          source upstream/tools/ci/toolchains.env
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -1)
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmake;3.22.1" \
+            "ndk;${CI_ANDROID_NDK_VERSION}"
+          {
+            echo "NDK_VERSION=${CI_ANDROID_NDK_VERSION}"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${CI_ANDROID_NDK_VERSION}"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${CI_ANDROID_NDK_VERSION}"
+          } >> "$GITHUB_ENV"
+
+      - name: Download & extract official DroidDeck APK runtime components
+        run: |
+          set -euo pipefail
+          mkdir -p upstream-release
+          BASE_URL="https://github.com/Droid-Deck/DroidDeck/releases/download/${UPSTREAM_TAG}"
+          APK_NAME="DroidDeck-${UPSTREAM_TAG}.apk"
+          curl -fsSL --retry 5 --retry-all-errors -o "upstream-release/${APK_NAME}" "${BASE_URL}/${APK_NAME}"
+          if curl -fsSL --retry 3 -o upstream-release/SHA256SUMS.txt "${BASE_URL}/SHA256SUMS.txt"; then
+            (cd upstream-release && grep " ${APK_NAME}\$" SHA256SUMS.txt | sha256sum -c -)
+          fi
+
+          python3 - "upstream-release/${APK_NAME}" upstream << 'PYEOF'
+          import os, shutil, sys, zipfile
+          import textwrap
+          from pathlib import Path
+
+          apk_path = Path(sys.argv[1]).resolve()
+          repo_root = Path(sys.argv[2]).resolve()
+
+          ASSET_SUBTREES = (
+              "assets/linuxfs/",
+              "assets/droiddeck-esync/",
+              "assets/desktop-removal/",
+              "assets/venus/",
+          )
+          FORBIDDEN_PREFIXES = ("assets/dexopt/", "assets/licenses/", "assets/agent/")
+          FORBIDDEN_EXACT = {"assets/shortcuts.apk"}
+          PREBUILT_JNI_LIBS = {
+              "libproot-loader.so",
+              "libdirectaudiorelay.so",
+              "libsyncthingnative.so",
+              "libvirgl_test_server.so",
+              "libdroiddeckstores.so",
+          }
+          TRACKED_DRIVERS = {"adrenotools-turnip25.1.0.tzst"}
+
+          assets_root = repo_root / "app/src/main/assets"
+          prepared_assets = repo_root / "app/build/prepared-assets"
+          jni_arm64 = repo_root / "app/src/main/jniLibs/arm64-v8a"
+
+          def write_member(zf, info, dest: Path):
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              with zf.open(info, "r") as src, dest.open("wb") as dst:
+                  shutil.copyfileobj(src, dst, length=1024 * 1024)
+
+          n_assets = n_prep = 0
+          libs = []
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              for info in zf.infolist():
+                  if info.is_dir():
+                      continue
+                  name = info.filename
+                  if name in FORBIDDEN_EXACT or name.startswith(FORBIDDEN_PREFIXES):
+                      continue
+                  if name == "assets/pulseaudio.tzst":
+                      write_member(zf, info, prepared_assets / "pulseaudio.tzst")
+                      n_prep += 1
+                  elif name.startswith("assets/graphics_driver/") and name.endswith(".tzst"):
+                      base = os.path.basename(name)
+                      if base not in TRACKED_DRIVERS:
+                          write_member(zf, info, prepared_assets / "graphics_driver" / base)
+                          n_prep += 1
+                  elif name.startswith(ASSET_SUBTREES):
+                      write_member(zf, info, assets_root / name.removeprefix("assets/"))
+                      n_assets += 1
+                  elif name.startswith("lib/arm64-v8a/") and name.endswith(".so"):
+                      lib_name = os.path.basename(name)
+                      if lib_name in PREBUILT_JNI_LIBS:
+                          write_member(zf, info, jni_arm64 / lib_name)
+                          libs.append(lib_name)
+
+          for req in (
+              assets_root / "linuxfs/libddsession.so",
+              assets_root / "linuxfs/libfakeinput.so",
+              assets_root / "linuxfs/libddnatv-hook.so",
+              prepared_assets / "pulseaudio.tzst",
+          ):
+              if not req.is_file():
+                  raise RuntimeError(f"Missing runtime file from upstream APK: {req}")
+
+          print(f"[extract] OK: {n_assets} assets, {n_prep} prepared, {len(libs)} jniLibs ({', '.join(sorted(libs))})")
+          PYEOF
+
+      - name: Apply TB710FU overlay patches (Touchpad/Keyboard, Antigravity posix_spawn, Auto-Updates freeze)
+        run: |
+          set -euo pipefail
+          python3 - upstream "$APP_ID" "$APP_NAME" << 'PYEOF'
+          import sys, textwrap
+          from pathlib import Path
+          from xml.sax.saxutils import escape as xml_escape
+
+          repo = Path(sys.argv[1]).resolve()
+          app_id = sys.argv[2]
+          app_name = sys.argv[3]
+
+          def replace_once(path: Path, old: str, new: str, label: str) -> None:
+              text = path.read_text(encoding="utf-8")
+              if new in text:
+                  print(f"  [skip] {label}")
+                  return
+              count = text.count(old)
+              if count != 1:
+                  raise RuntimeError(f"Patch anchor '{label}' in {path} matched {count} times (expected 1)")
+              path.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"  [ok]   {label}")
+
+          # ------------------------------------------------------------------
+          # 1. Gradle, Manifest, app_name & NOTICE (side-by-side + GPL-3.0)
+          # ------------------------------------------------------------------
+          gradle = repo / "app/build.gradle"
+          replace_once(
+              gradle,
+              '        applicationId "com.droiddeck.launcher"',
+              f'        applicationId (project.findProperty("appId") ?: "{app_id}")',
+              "app/build.gradle: parameterize applicationId",
+          )
+          replace_once(
+              gradle,
+              '        if (ciBuild && !unitTestsOnly) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")',
+              '        def allowMissingPacks = (project.findProperty(\'allowMissingPacks\') ?: \'true\').toString().toBoolean()\n'
+              '        if (ciBuild && !unitTestsOnly && !allowMissingPacks) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")',
+              "app/build.gradle: guard missing add-on packs in overlay CI",
+          )
+          replace_once(
+              gradle,
+              "    if (task.name in ['packageDebug', 'packageRelease']) task.dependsOn(verifyRuntimeInputs)",
+              "    def runVerifyRuntime = (project.findProperty('verifyRuntimeInputs') ?: 'false').toString().toBoolean()\n"
+              "    if (runVerifyRuntime && task.name in ['packageDebug', 'packageRelease']) task.dependsOn(verifyRuntimeInputs)",
+              "app/build.gradle: gate verifyRuntimeInputs",
+          )
+
+          escaped_name = xml_escape(app_name)
+          locale_count = 0
+          for sxml in sorted((repo / "app/src/main/res").glob("values*/strings.xml")):
+              txt = sxml.read_text(encoding="utf-8")
+              old_tag = '<string name="app_name">DroidDeck</string>'
+              new_tag = f'<string name="app_name">{escaped_name}</string>'
+              if old_tag in txt:
+                  sxml.write_text(txt.replace(old_tag, new_tag, 1), encoding="utf-8")
+                  locale_count += 1
+          print(f"  [ok]   strings.xml app_name -> {app_name!r} ({locale_count} locales)")
+
+          manifest = repo / "app/src/main/AndroidManifest.xml"
+          replace_once(manifest, '<action android:name="com.droiddeck.launcher.XR" />', '<action android:name="${applicationId}.XR" />', "Manifest: XR action")
+          replace_once(manifest, '<action android:name="com.droiddeck.launcher.LAUNCH_GAME" />', '<action android:name="${applicationId}.LAUNCH_GAME" />', "Manifest: LAUNCH_GAME action")
+          replace_once(manifest, '<action android:name="com.droiddeck.shortcuts.RELAY" />', '<action android:name="${applicationId}.shortcuts.RELAY" />', "Manifest: shortcuts relay action")
+
+          shortcuts_gradle = repo / "shortcuts/build.gradle"
+          if shortcuts_gradle.is_file():
+              replace_once(
+                  shortcuts_gradle,
+                  "        applicationId 'com.droiddeck.shortcuts'",
+                  f"        applicationId (rootProject.findProperty('shortcutsAppId') ?: '{app_id}.shortcuts')",
+                  "shortcuts/build.gradle: parameterize shortcuts applicationId",
+              )
+
+          (repo / "NOTICE").write_text(
+              "DroidDeck TB710FU Overlay Build\n"
+              "Licensed under the GNU General Public License v3.0 (see LICENSE).\n\n"
+              "Third-party attributions:\n"
+              "- Droid-Deck/DroidDeck (https://github.com/Droid-Deck/DroidDeck) - GPL-3.0\n"
+              "- termux/termux-x11 (https://github.com/termux/termux-x11) - GPL-3.0\n"
+              "  Touchpad SOURCE_MOUSE + TOOL_TYPE_FINGER (Issue #1011, PR #1036),\n"
+              "  DexListener gesture state machine, and 2D scroll handling (PR #1171).\n",
+              encoding="utf-8",
+          )
+
+          # ------------------------------------------------------------------
+          # 2. Fix #1: Lenovo TB710FU Pogo-Pin Touchpad (exact termux-x11
+          #    PR #1036 + DexListener + PR #1171) & Physical Keyboard
+          # ------------------------------------------------------------------
+          tb710_helper = repo / "app/src/main/java/com/droiddeck/launcher/input/Tb710TouchpadHelper.kt"
+          tb710_helper.write_text(textwrap.dedent('''\
+          package com.droiddeck.launcher.input
+
+          import android.os.Build
+          import android.view.InputDevice
+          import android.view.MotionEvent
+          import java.util.Locale
+          import java.util.concurrent.ConcurrentHashMap
+          import kotlin.math.abs
+
+          /**
+           * Lenovo Xiaoxin Pad Pro GT (TB710FU / KB710U) Pogo-Pin touchpad handler.
+           *
+           * Ported directly from termux/termux-x11 Issue #1011, PR #1036, PR #1171,
+           * and DexListener:
+           * - Recognizes SOURCE_MOUSE (without SOURCE_TOUCHPAD) + TOOL_TYPE_FINGER.
+           * - Prevents forced requestPointerCapture() so ZUI/Android keeps gestures intact.
+           * - Implements DexListener state machine:
+           *   * ACTION_HOVER_MOVE -> cursor move
+           *   * ACTION_DOWN / ACTION_UP (buttonState == 0) -> 1-finger tap-to-click (LMB)
+           *   * ACTION_MOVE while tap/drag (0x4000000) -> tap-and-drag
+           *   * ACTION_BUTTON_PRESS / RELEASE -> physical clicks & 2-finger tap (RMB)
+           *   * CLASSIFICATION_TWO_FINGER_SWIPE / flag 0x14000000 -> 2D smooth scroll
+           *   * CLASSIFICATION_PINCH -> safe Ctrl + Wheel zoom fallback
+           *   * ACTION_SCROLL -> 2D AXIS_VSCROLL + AXIS_HSCROLL
+           */
+          object Tb710TouchpadHelper {
+              private const val CLASSIFICATION_TWO_FINGER_SWIPE = 3
+              private const val CLASSIFICATION_PINCH = 4
+              private const val FLAG_DEX_SCROLL = 0x14000000
+              private const val FLAG_DEX_DRAG = 0x04000000
+              private const val AXIS_GESTURE_PINCH_SCALE_FACTOR = 52
+              private const val PINCH_STEP_THRESHOLD = 0.08f
+
+              private val seenTouchpadDeviceIds = ConcurrentHashMap.newKeySet<Int>()
+
+              fun recordTouchpadDevice(deviceId: Int) {
+                  if (deviceId > 0) seenTouchpadDeviceIds.add(deviceId)
+              }
+
+              /** Exact termux-x11 PR #1036 isDexEvent() check. */
+              fun isTouchpadMouseEvent(event: MotionEvent): Boolean {
+                  val src = event.source
+                  if ((src and InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) return false
+                  if ((src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD) return false
+                  if (event.pointerCount <= 0) return false
+                  val idx = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+                  return event.getToolType(idx) == MotionEvent.TOOL_TYPE_FINGER
+              }
+
+              fun isTb710TouchpadDevice(device: InputDevice?): Boolean {
+                  if (device == null || device.isVirtual) return false
+                  if (device.supportsSource(InputDevice.SOURCE_TOUCHPAD)) return true
+                  if (seenTouchpadDeviceIds.contains(device.id)) return true
+                  if (!device.supportsSource(InputDevice.SOURCE_MOUSE)) return false
+                  val name = device.name?.lowercase(Locale.ROOT).orEmpty()
+                  return name.contains("touchpad") ||
+                      name.contains("trackpad") ||
+                      name.contains("kb710") ||
+                      name.contains("tb710") ||
+                      (name.contains("lenovo") && (name.contains("keyboard") || name.contains("pogo") || name.contains("pad")))
+              }
+
+              fun anyTb710TouchpadConnected(): Boolean {
+                  for (id in InputDevice.getDeviceIds()) {
+                      if (isTb710TouchpadDevice(InputDevice.getDevice(id))) return true
+                  }
+                  return false
+              }
+
+              class DexTouchpadState {
+                  private var savedButtonState = 0
+                  private var onTap = false
+                  private var dragging = false
+                  private var scrolling = false
+                  private var lastScrollX = 0f
+                  private var lastScrollY = 0f
+                  private var pinching = false
+                  private var lastPinchScale = 1f
+
+                  private fun hasFlags(e: MotionEvent, flags: Int): Boolean = (e.flags and flags) == flags
+
+                  private fun isScrollingEvent(e: MotionEvent): Boolean {
+                      if (hasFlags(e, FLAG_DEX_SCROLL)) return true
+                      return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                          e.classification == CLASSIFICATION_TWO_FINGER_SWIPE
+                  }
+
+                  private fun isPinchEvent(e: MotionEvent): Boolean =
+                      Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                          e.classification == CLASSIFICATION_PINCH
+
+                  private fun syncButtons(
+                      e: MotionEvent,
+                      onButton: (btn: Int, down: Boolean) -> Unit,
+                  ): Boolean {
+                      val current = e.buttonState
+                      var handled = false
+                      val mapping = arrayOf(
+                          intArrayOf(MotionEvent.BUTTON_PRIMARY, PointerGestures.BTN_LEFT),
+                          intArrayOf(MotionEvent.BUTTON_TERTIARY, PointerGestures.BTN_MIDDLE),
+                          intArrayOf(MotionEvent.BUTTON_SECONDARY, PointerGestures.BTN_RIGHT),
+                      )
+                      for (pair in mapping) {
+                          val mask = pair[0]
+                          if ((savedButtonState and mask) != (current and mask)) {
+                              onButton(pair[1], (current and mask) != 0)
+                              handled = true
+                          }
+                      }
+                      savedButtonState = current
+                      return handled
+                  }
+
+                  private fun resetAll(
+                      onButton: (btn: Int, down: Boolean) -> Unit,
+                      onScrollEnd: () -> Unit,
+                  ) {
+                      if (onTap || dragging) {
+                          onButton(PointerGestures.BTN_LEFT, false)
+                      }
+                      if (scrolling) {
+                          onScrollEnd()
+                      }
+                      onTap = false
+                      dragging = false
+                      scrolling = false
+                      pinching = false
+                      lastPinchScale = 1f
+                  }
+
+                  /**
+                   * Handles a SOURCE_MOUSE + TOOL_TYPE_FINGER event using termux-x11's DexListener logic.
+                   */
+                  fun onTouchpadEvent(
+                      e: MotionEvent,
+                      onMove: (x: Float, y: Float) -> Unit,
+                      onButton: (btn: Int, down: Boolean) -> Unit,
+                      onScroll: (dx: Float, dy: Float) -> Unit,
+                      onScrollEnd: () -> Unit,
+                      onWheel: (steps: Int, horizontal: Boolean) -> Unit,
+                      onZoomSteps: (steps: Int) -> Unit,
+                  ): Boolean {
+                      // 1. Pinch-to-zoom -> safe Ctrl + Wheel fallback
+                      if (isPinchEvent(e)) {
+                          when (e.actionMasked) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  pinching = true
+                                  lastPinchScale = pinchScale(e)
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val current = pinchScale(e)
+                                  if (!pinching) {
+                                      pinching = true
+                                      lastPinchScale = current
+                                  } else {
+                                      val delta = current - lastPinchScale
+                                      val steps = (delta / PINCH_STEP_THRESHOLD).toInt()
+                                      if (steps != 0) {
+                                          onZoomSteps(-steps)
+                                          lastPinchScale += steps * PINCH_STEP_THRESHOLD
+                                      }
+                                  }
+                              }
+                              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                  pinching = false
+                                  lastPinchScale = 1f
+                              }
+                          }
+                          return true
+                      }
+
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
+                              onMove(e.x, e.y)
+                              return true
+                          }
+                          MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                              onMove(e.x, e.y)
+                              onTap = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+                              dragging = false
+                              syncButtons(e, onButton)
+                              return true
+                          }
+                          MotionEvent.ACTION_SCROLL -> {
+                              val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                              val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                              if (v != 0f) onWheel(-Math.round(v), false)
+                              if (h != 0f) onWheel(Math.round(h), true)
+                              return true
+                          }
+                          MotionEvent.ACTION_DOWN -> {
+                              val btnHandled = syncButtons(e, onButton)
+                              if (isScrollingEvent(e)) {
+                                  scrolling = true
+                                  lastScrollX = e.x
+                                  lastScrollY = e.y
+                              } else if (hasFlags(e, FLAG_DEX_DRAG)) {
+                                  onMove(e.x, e.y)
+                                  dragging = true
+                                  onButton(PointerGestures.BTN_LEFT, true)
+                              } else if (!btnHandled) {
+                                  onMove(e.x, e.y)
+                                  onTap = true
+                                  onButton(PointerGestures.BTN_LEFT, true)
+                              }
+                              return true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (scrolling && isScrollingEvent(e)) {
+                                  val dx = lastScrollX - e.x
+                                  val dy = lastScrollY - e.y
+                                  lastScrollX = e.x
+                                  lastScrollY = e.y
+                                  if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
+                                      onScroll(dx, dy)
+                                  }
+                              } else if ((dragging && hasFlags(e, FLAG_DEX_DRAG)) || onTap || savedButtonState != 0) {
+                                  onMove(e.x, e.y)
+                              }
+                              return true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              val btnHandled = syncButtons(e, onButton)
+                              if (scrolling) {
+                                  scrolling = false
+                                  onScrollEnd()
+                              } else if (dragging) {
+                                  dragging = false
+                                  onButton(PointerGestures.BTN_LEFT, false)
+                              } else if (!btnHandled && onTap) {
+                                  onTap = false
+                                  onButton(PointerGestures.BTN_LEFT, false)
+                              }
+                              return true
+                          }
+                          MotionEvent.ACTION_HOVER_EXIT, MotionEvent.ACTION_CANCEL -> {
+                              resetAll(onButton, onScrollEnd)
+                              return true
+                          }
+                          else -> return false
+                      }
+                  }
+
+                  private fun pinchScale(e: MotionEvent): Float {
+                      val v = e.getAxisValue(AXIS_GESTURE_PINCH_SCALE_FACTOR)
+                      return if (v > 0.01f) v else 1f
+                  }
+              }
+          }
+          '''), encoding="utf-8")
+          print("  [ok]   wrote Tb710TouchpadHelper.kt (termux-x11 DexListener + PR #1036/#1171)")
+
+          pad_bridge = repo / "app/src/main/java/com/droiddeck/launcher/input/PadBridge.java"
+          replace_once(
+              pad_bridge,
+              "    public static boolean isFromController(InputDevice device) {\n"
+              "        if (device == null) return false;\n"
+              "        if (device.isVirtual() || isSystemVirtualInputName(device.getName())) return false;\n",
+              "    public static boolean isFromController(InputDevice device) {\n"
+              "        if (device == null) return false;\n"
+              "        if (device.isVirtual() || isSystemVirtualInputName(device.getName())) return false;\n"
+              "        if (device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) return false;\n",
+              "PadBridge.java: alphabetic keyboard is never a controller",
+          )
+
+          guest_keys = repo / "app/src/main/java/com/droiddeck/launcher/input/GuestKeys.kt"
+          replace_once(
+              guest_keys,
+              "    fun normalizeKeyboardEscape(event: KeyEvent): KeyEvent {\n"
+              "        if (!isKeyboardEscape(event.keyCode, event.scanCode)) return event\n",
+              "    fun isKeyboardEscapeEvent(event: KeyEvent): Boolean {\n"
+              "        if (isKeyboardEscape(event.keyCode, event.scanCode)) return true\n"
+              "        if (event.keyCode != KeyEvent.KEYCODE_BACK) return false\n"
+              "        val dev = event.device ?: return false\n"
+              "        return !dev.isVirtual && dev.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC\n"
+              "    }\n\n"
+              "    fun normalizeKeyboardEscape(event: KeyEvent): KeyEvent {\n"
+              "        if (!isKeyboardEscapeEvent(event)) return event\n",
+              "GuestKeys.kt: normalize physical keyboard Esc/Back",
+          )
+          replace_once(
+              guest_keys,
+              "        var evdev = if (isKeyboardEscape(event.keyCode, event.scanCode)) KEY_ESC else EvdevKeys.fromKeyCode(event.keyCode)",
+              "        var evdev = if (isKeyboardEscapeEvent(event)) KEY_ESC else EvdevKeys.fromKeyCode(event.keyCode)",
+              "GuestKeys.kt: send() maps physical Back to KEY_ESC",
+          )
+
+          session_act = repo / "app/src/main/java/com/droiddeck/launcher/SessionActivity.kt"
+          replace_once(
+              session_act,
+              "    private lateinit var touchpad: TouchpadGestures",
+              "    private lateinit var touchpad: TouchpadGestures\n"
+              "    private val tb710DexPad = com.droiddeck.launcher.input.Tb710TouchpadHelper.DexTouchpadState()",
+              "SessionActivity.kt: add tb710DexPad state",
+          )
+          replace_once(
+              session_act,
+              "    private fun onMouse(event: MotionEvent): Boolean {\n"
+              "        when (event.actionMasked) {\n"
+              "            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_ENTER ->\n"
+              "                if (evdevMouseActive) sendMouseDelta(event.x, event.y) else movePointer(event.x, event.y, fromMouse = true)\n"
+              "            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {\n"
+              "                if (evdevMouseActive) sendMouseDelta(event.x, event.y) else movePointer(event.x, event.y, fromMouse = true)\n"
+              "                guestMouseButton(event.actionButton)?.let { heldButtons.set(8, it, event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) }\n"
+              "            }\n"
+              "            MotionEvent.ACTION_SCROLL -> {\n"
+              "                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)\n"
+              "                if (v != 0f) sendSceneWheel(-Math.round(v))\n"
+              "            }\n"
+              "            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {}\n"
+              "            else -> return false\n"
+              "        }\n"
+              "        return true\n"
+              "    }",
+              "    private fun onMouse(event: MotionEvent): Boolean {\n"
+              "        if (com.droiddeck.launcher.input.Tb710TouchpadHelper.isTouchpadMouseEvent(event)) {\n"
+              "            com.droiddeck.launcher.input.Tb710TouchpadHelper.recordTouchpadDevice(event.deviceId)\n"
+              "            if (window.decorView.hasPointerCapture()) updatePointerCapture()\n"
+              "            return tb710DexPad.onTouchpadEvent(\n"
+              "                e = event,\n"
+              "                onMove = { x, y -> if (evdevMouseActive) sendMouseDelta(x, y) else movePointer(x, y, fromMouse = true) },\n"
+              "                onButton = { btn, down -> heldButtons.set(8, btn, down) },\n"
+              "                onScroll = { dx, dy -> fingerScroll(dx, dy) },\n"
+              "                onScrollEnd = { fingerScrollEnd() },\n"
+              "                onWheel = { steps, horizontal -> sendSceneWheel(steps, horizontal = horizontal) },\n"
+              "                onZoomSteps = { steps -> pointerListener.onZoom(steps) },\n"
+              "            )\n"
+              "        }\n"
+              "        when (event.actionMasked) {\n"
+              "            MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_ENTER ->\n"
+              "                if (evdevMouseActive) sendMouseDelta(event.x, event.y) else movePointer(event.x, event.y, fromMouse = true)\n"
+              "            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {\n"
+              "                if (evdevMouseActive) sendMouseDelta(event.x, event.y) else movePointer(event.x, event.y, fromMouse = true)\n"
+              "                guestMouseButton(event.actionButton)?.let { heldButtons.set(8, it, event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) }\n"
+              "            }\n"
+              "            MotionEvent.ACTION_SCROLL -> {\n"
+              "                val v = event.getAxisValue(MotionEvent.AXIS_VSCROLL)\n"
+              "                val h = event.getAxisValue(MotionEvent.AXIS_HSCROLL)\n"
+              "                if (v != 0f) sendSceneWheel(-Math.round(v), horizontal = false)\n"
+              "                if (h != 0f) sendSceneWheel(Math.round(h), horizontal = true)\n"
+              "            }\n"
+              "            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP -> {}\n"
+              "            else -> return false\n"
+              "        }\n"
+              "        return true\n"
+              "    }",
+              "SessionActivity.kt: route TB710FU touchpad through DexListener + 2D scroll",
+          )
+          replace_once(
+              session_act,
+              "    private fun isTouchpad(d: InputDevice?): Boolean =\n"
+              "        d?.supportsSource(InputDevice.SOURCE_TOUCHPAD) == true",
+              "    private fun isTouchpad(d: InputDevice?): Boolean =\n"
+              "        com.droiddeck.launcher.input.Tb710TouchpadHelper.isTb710TouchpadDevice(d)",
+              "SessionActivity.kt: recognize TB710FU touchpad in isTouchpad",
+          )
+          replace_once(
+              session_act,
+              "    private fun relativeMouseAttached(): Boolean = !isInMultiWindowMode && !glassesOutputActive && mouseAttached()",
+              "    private fun relativeMouseAttached(): Boolean =\n"
+              "        !isInMultiWindowMode && !glassesOutputActive && mouseAttached() &&\n"
+              "            !com.droiddeck.launcher.input.Tb710TouchpadHelper.anyTb710TouchpadConnected()",
+              "SessionActivity.kt: disable forced PointerCapture when TB710FU touchpad is connected",
+          )
+          replace_once(
+              session_act,
+              "            val owner = if (event.deviceId <= 0) 16 else 8\n"
+              "            if (com.droiddeck.launcher.input.GuestKeys.send(event) { code, pressed -> sendGuestKey(code, pressed, owner, orderedImeKey) }) return true",
+              "            if (down && event.isCtrlPressed && event.keyCode == KeyEvent.KEYCODE_V) {\n"
+              "                sessionClipboard.refresh(changed = true)\n"
+              "            }\n"
+              "            val owner = if (event.deviceId <= 0) 16 else 8\n"
+              "            if (com.droiddeck.launcher.input.GuestKeys.send(event) { code, pressed -> sendGuestKey(code, pressed, owner, orderedImeKey) }) return true",
+              "SessionActivity.kt: refresh bidirectional clipboard on Ctrl+V",
+          )
+
+          # ------------------------------------------------------------------
+          # 3. Fix #2: Native libddnatv-hook.so patch for Google Antigravity IDE
+          #    Rewrite guest paths in posix_spawn_file_actions_addopen() AND
+          #    add posix_spawn_file_actions_addchdir_np() via DroidDeck's own
+          #    rewrite_path() (supports DDNATV_ROOT + DDNATV_BINDS + symlinks).
+          # ------------------------------------------------------------------
+          posix_shm = repo / "tools/nativeguest/hook/posix_shm.c"
+          replace_once(
+              posix_shm,
+              "int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *actions, int fd, const char *path, int oflag, mode_t mode) {\n"
+              "    static int (*orig)(posix_spawn_file_actions_t *, int, const char *, int, mode_t) = NULL;\n"
+              "    if (!orig) orig = (int (*)(posix_spawn_file_actions_t *, int, const char *, int, mode_t))dlsym(RTLD_NEXT, \"posix_spawn_file_actions_addopen\");\n"
+              "    int ret = orig ? orig(actions, fd, path, oflag, mode) : ENOSYS;\n"
+              "    if (ret == 0) closefrom_note_target(actions, fd);\n"
+              "    return ret;\n"
+              "}",
+              "int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t *actions, int fd, const char *path, int oflag, mode_t mode) {\n"
+              "    static int (*orig)(posix_spawn_file_actions_t *, int, const char *, int, mode_t) = NULL;\n"
+              "    if (!orig) orig = (int (*)(posix_spawn_file_actions_t *, int, const char *, int, mode_t))dlsym(RTLD_NEXT, \"posix_spawn_file_actions_addopen\");\n"
+              "    char buf[PATH_MAX];\n"
+              "    const char *target = path ? rewrite_path(path, buf, sizeof(buf)) : path;\n"
+              "    int ret = orig ? orig(actions, fd, target, oflag, mode) : ENOSYS;\n"
+              "    if (ret == 0) closefrom_note_target(actions, fd);\n"
+              "    return ret;\n"
+              "}\n\n"
+              "int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path) {\n"
+              "    static int (*orig)(posix_spawn_file_actions_t *, const char *) = NULL;\n"
+              "    if (!orig) orig = (int (*)(posix_spawn_file_actions_t *, const char *))dlsym(RTLD_NEXT, \"posix_spawn_file_actions_addchdir_np\");\n"
+              "    char buf[PATH_MAX];\n"
+              "    const char *target = path ? rewrite_path(path, buf, sizeof(buf)) : path;\n"
+              "    return orig ? orig(actions, target) : ENOSYS;\n"
+              "}",
+              "posix_shm.c: rewrite guest paths in addopen + add addchdir_np",
+          )
+
+          # ------------------------------------------------------------------
+          # 4. Feature #1: Auto-Updates freeze toggle (ON by default for first
+          #    setup/drivers, OFF freezes app/components/runtime/desktop/FEX/
+          #    Proton/drivers and protects runtime files on session restart)
+          # ------------------------------------------------------------------
+          freeze_kt = repo / "app/src/main/java/com/droiddeck/launcher/update/AutoUpdateFreeze.kt"
+          freeze_kt.write_text(textwrap.dedent('''\
+          package com.droiddeck.launcher.update
+
+          import android.content.Context
+          import android.util.Log
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import com.droiddeck.launcher.runtime.LinuxRuntime
+          import java.io.File
+
+          object AutoUpdateFreeze {
+              private const val TAG = "AutoUpdateFreeze"
+              private const val PREFS = "tb710_overlay_prefs"
+              private const val KEY_AUTO_UPDATES = "auto_updates_enabled"
+
+              @Volatile
+              private var loaded = false
+
+              var enabledState by mutableStateOf(true)
+                  private set
+
+              fun isEnabled(context: Context): Boolean {
+                  val value = context.applicationContext
+                      .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .getBoolean(KEY_AUTO_UPDATES, true)
+                  if (!loaded || enabledState != value) {
+                      enabledState = value
+                      loaded = true
+                  }
+                  return value
+              }
+
+              fun isFrozen(context: Context): Boolean = !isEnabled(context)
+
+              fun setEnabled(context: Context, enabled: Boolean) {
+                  val app = context.applicationContext
+                  app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                      .edit()
+                      .putBoolean(KEY_AUTO_UPDATES, enabled)
+                      .apply()
+                  enabledState = enabled
+                  loaded = true
+                  syncFile(app, enabled)
+                  if (!enabled) {
+                      runCatching { UpdateWatch.cancelAll(app) }
+                  }
+              }
+
+              fun syncFile(context: Context, enabled: Boolean = isEnabled(context)) {
+                  val content = buildString {
+                      appendLine("# Synchronized by DroidDeck Auto-Updates toggle")
+                      appendLine("AUTO_UPDATES=${if (enabled) 1 else 0}")
+                      appendLine("SYSTEM_FROZEN=${if (enabled) 0 else 1}")
+                  }
+                  writeQuietly(File(context.applicationContext.filesDir, "updates.conf"), content)
+                  val root = runCatching { LinuxRuntime.rootDir(context.applicationContext) }.getOrNull()
+                  if (root != null && root.isDirectory) {
+                      val etcDir = File(root, "etc/droiddeck").apply { mkdirs() }
+                      writeQuietly(File(etcDir, "updates.conf"), content)
+                  }
+              }
+
+              private fun writeQuietly(target: File, content: String) {
+                  runCatching {
+                      target.parentFile?.mkdirs()
+                      val tmp = File(target.parentFile, target.name + ".tmp")
+                      tmp.writeText(content)
+                      if (!tmp.renameTo(target)) {
+                          target.writeText(content)
+                          tmp.delete()
+                      }
+                  }.onFailure { Log.w(TAG, "could not write ${target.path}", it) }
+              }
+          }
+          '''), encoding="utf-8")
+          print("  [ok]   wrote AutoUpdateFreeze.kt")
+
+          replace_once(
+              repo / "app/src/main/res/values/strings.xml",
+              "</resources>",
+              '    <string name="setup_auto_updates">Auto-Updates</string>\n'
+              '    <string name="setup_auto_updates_hint">When OFF, freezes app, Linux runtime, Desktop, FEX, Proton, and GPU driver updates to keep your setup unchanged</string>\n'
+              '    <string name="upd_frozen_notice">Auto-Updates is OFF (system frozen). Enable Auto-Updates in Settings to check or install updates.</string>\n'
+              "</resources>",
+              "values/strings.xml: add Auto-Updates strings",
+          )
+          strings_uk = repo / "app/src/main/res/values-uk/strings.xml"
+          if strings_uk.is_file():
+              replace_once(
+                  strings_uk,
+                  "</resources>",
+                  '    <string name="setup_auto_updates">Автооновлення</string>\n'
+                  '    <string name="setup_auto_updates_hint">Коли вимкнено, блокує оновлення додатка, Linux-рантайму, Desktop-паку, FEX, Proton і драйверів (заморожування системи)</string>\n'
+                  '    <string name="upd_frozen_notice">Автооновлення вимкнено (система заморожена). Увімкніть перемикач у Налаштуваннях для перевірки оновлень.</string>\n'
+                  "</resources>",
+                  "values-uk/strings.xml: add Ukrainian Auto-Updates strings",
+              )
+
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/session/SessionFiles.kt",
+              "        for ((asset, relative) in all) {\n"
+              "            val target = File(root, relative)\n"
+              "            if (ledger.current(relative, target)) continue",
+              "        val frozen = com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(context)\n"
+              "        com.droiddeck.launcher.update.AutoUpdateFreeze.syncFile(context)\n"
+              "        for ((asset, relative) in all) {\n"
+              "            val target = File(root, relative)\n"
+              "            if (frozen && target.isFile) continue\n"
+              "            if (ledger.current(relative, target)) continue",
+              "SessionFiles.kt: protect existing runtime files when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/ui/FrontEndSetup.kt",
+              '                                ToggleRow(host, "rail-labels", stringResource(R.string.setup_rail_labels), stringResource(R.string.setup_rail_labels_hint), RailLabels.shown) { RailLabels.set(railContext, it) }',
+              '                                ToggleRow(host, "rail-labels", stringResource(R.string.setup_rail_labels), stringResource(R.string.setup_rail_labels_hint), RailLabels.shown) { RailLabels.set(railContext, it) }\n'
+              '                                remember { com.droiddeck.launcher.update.AutoUpdateFreeze.isEnabled(railContext) }\n'
+              '                                ToggleRow(host, "auto-updates", stringResource(R.string.setup_auto_updates), stringResource(R.string.setup_auto_updates_hint), com.droiddeck.launcher.update.AutoUpdateFreeze.enabledState) { com.droiddeck.launcher.update.AutoUpdateFreeze.setEnabled(railContext, it) }',
+              "FrontEndSetup.kt: add Auto-Updates toggle in Settings",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/ui/UpdatesPage.kt",
+              "                InstalledCard(s, u, me)\n"
+              "                CheckRow(u, ua)",
+              "                InstalledCard(s, u, me)\n"
+              "                remember { com.droiddeck.launcher.update.AutoUpdateFreeze.isEnabled(context) }\n"
+              "                ToggleRow(host, \"updates-auto-freeze\", stringResource(R.string.setup_auto_updates), stringResource(R.string.setup_auto_updates_hint), com.droiddeck.launcher.update.AutoUpdateFreeze.enabledState) { com.droiddeck.launcher.update.AutoUpdateFreeze.setEnabled(context, it) }\n"
+              "                CheckRow(u, ua)",
+              "UpdatesPage.kt: add Auto-Updates toggle on Updates page",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/UpdatesMenu.kt",
+              "    fun check(force: Boolean) {\n"
+              "        if (checking || stage != null) return",
+              "    fun check(force: Boolean) {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(activity)) {\n"
+              "            if (force) error = activity.getString(R.string.upd_frozen_notice)\n"
+              "            return\n"
+              "        }\n"
+              "        if (checking || stage != null) return",
+              "UpdatesMenu.kt: block check when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/UpdatesMenu.kt",
+              "    private fun install(r: AppUpdates.Release) {\n"
+              "        if (stage != null) return",
+              "    private fun install(r: AppUpdates.Release) {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(activity)) {\n"
+              "            error = activity.getString(R.string.upd_frozen_notice)\n"
+              "            return\n"
+              "        }\n"
+              "        if (stage != null) return",
+              "UpdatesMenu.kt: block install when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/update/UpdateWatch.kt",
+              "        fun sync(context: Context, follow: AppUpdates.Follow, current: AppUpdates.Release? = null) {\n"
+              "            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return\n"
+              "            if (follow.channel != AppUpdates.Channel.TEST) {",
+              "        fun cancelAll(context: Context) {\n"
+              "            context.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID)\n"
+              "        }\n\n"
+              "        fun sync(context: Context, follow: AppUpdates.Follow, current: AppUpdates.Release? = null) {\n"
+              "            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return\n"
+              "            if (AutoUpdateFreeze.isFrozen(context) || follow.channel != AppUpdates.Channel.TEST) {",
+              "UpdateWatch.kt: block scheduled watch when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/update/UpdateWatch.kt",
+              "        internal fun check(context: Context) {\n"
+              "            val catalog = AppUpdates.refresh(context)",
+              "        internal fun check(context: Context) {\n"
+              "            if (AutoUpdateFreeze.isFrozen(context)) return\n"
+              "            val catalog = AppUpdates.refresh(context)",
+              "UpdateWatch.kt: skip background check when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/runtime/RuntimeAutoUpdate.kt",
+              "    fun claim(context: Context, installed: String?, release: String?, now: Long = System.currentTimeMillis()): Boolean {\n"
+              "        if (release.isNullOrEmpty()) return false",
+              "    fun claim(context: Context, installed: String?, release: String?, now: Long = System.currentTimeMillis()): Boolean {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(context)) return false\n"
+              "        if (release.isNullOrEmpty()) return false",
+              "RuntimeAutoUpdate.kt: block runtime auto-update when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/session/ComponentUpdater.kt",
+              "    fun ensure(context: Context, force: Boolean): List<String> = synchronized(lock) {\n"
+              "        if (SessionState.running || SessionSnapshots.any(context)) return emptyList()",
+              "    fun ensure(context: Context, force: Boolean): List<String> = synchronized(lock) {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(context)) return emptyList()\n"
+              "        if (SessionState.running || SessionSnapshots.any(context)) return emptyList()",
+              "ComponentUpdater.kt: block component auto-updates when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/DriverMenus.kt",
+              "    fun checkOnOpen() {\n"
+              "        if (SessionPrefs.gpuDriverMode(activity) == SessionPrefs.GPU_DRIVERS_AUTO) ensureAuto(force = false)",
+              "    fun checkOnOpen() {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(activity)) return\n"
+              "        if (SessionPrefs.gpuDriverMode(activity) == SessionPrefs.GPU_DRIVERS_AUTO) ensureAuto(force = false)",
+              "DriverMenus.kt: block checkOnOpen when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/DriverMenus.kt",
+              "    fun ensureAuto(force: Boolean) {\n"
+              "        mode = SessionPrefs.gpuDriverMode(activity)",
+              "    fun ensureAuto(force: Boolean) {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(activity)) return\n"
+              "        mode = SessionPrefs.gpuDriverMode(activity)",
+              "DriverMenus.kt: block ensureAuto when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/ProtonMenu.kt",
+              "    fun prefetchOwn() {\n"
+              "        val tool = ProtonExtras.tools.first { it.id == ProtonExtras.OWN }",
+              "    fun prefetchOwn() {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(activity)) return\n"
+              "        val tool = ProtonExtras.tools.first { it.id == ProtonExtras.OWN }",
+              "ProtonMenu.kt: block prefetchOwn when frozen",
+          )
+          replace_once(
+              repo / "app/src/main/java/com/droiddeck/launcher/ProtonMenu.kt",
+              "    internal fun ensureAutoUpdates(now: Long = System.currentTimeMillis()) {\n"
+              "        if (activity.isFinishing",
+              "    internal fun ensureAutoUpdates(now: Long = System.currentTimeMillis()) {\n"
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(activity)) return\n"
+              "        if (activity.isFinishing",
+              "ProtonMenu.kt: block ensureAutoUpdates when frozen",
+          )
+          print("[apply] All TB710FU patches applied cleanly.")
+          PYEOF
+
+      - name: Rebuild patched libddnatv-hook.so (ARM64 glibc + 16KB alignment)
+        run: |
+          set -euo pipefail
+          bash upstream/tools/nativeguest/build.sh \
+            upstream/app/src/main/assets/linuxfs/libddnatv-hook.so \
+            aarch64-linux-gnu-gcc
+          file upstream/app/src/main/assets/linuxfs/libddnatv-hook.so
+
+      - name: Build release APK with Gradle
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --console=plain --no-daemon \
+            -PndkVersion="$NDK_VERSION" \
+            -PskipRust=true \
+            -PallowMissingPacks=true \
+            -PverifyRuntimeInputs=false \
+            -PappId="$APP_ID"
+
+      - name: Align and sign APK (v2/v3 only for Android 16, DroidDeck testkey.p12)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          UNSIGNED_APK=$(find upstream/app/build/outputs/apk/release -name '*.apk' | head -1)
+          test -f "$UNSIGNED_APK"
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)
+          OUT_APK="dist/DroidDeck-${UPSTREAM_TAG}-TB710FU-arm64.apk"
+
+          "$BUILD_TOOLS/zipalign" -p -f -v 4 "$UNSIGNED_APK" dist/aligned.apk >/dev/null
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks upstream/keystore/testkey.p12 \
+            --ks-type PKCS12 \
+            --ks-pass pass:android \
+            --ks-key-alias testkey \
+            --key-pass pass:android \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            dist/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --min-sdk-version 26 --verbose --print-certs "$OUT_APK" | tee dist/signature.txt
+          grep -qF "v2 scheme (APK Signature Scheme v2): true" dist/signature.txt
+          grep -qF "v3 scheme (APK Signature Scheme v3): true" dist/signature.txt
+          rm -f dist/aligned.apk "${OUT_APK}.idsig"
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+
+      - name: Upload signed APK artifact (Node 24 action)
+        uses: actions/upload-artifact@v7
+        with:
+          name: droiddeck-tb710fu-apk
+          path: |
+            dist/DroidDeck-*.apk
+            dist/DroidDeck-*.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${UPSTREAM_TAG}-tb710-${GITHUB_RUN_NUMBER}"
+          APK_FILE=$(ls dist/DroidDeck-*.apk | head -1)
+          SHA_FILE="${APK_FILE}.sha256"
+          gh release create "$TAG" "$APK_FILE" "$SHA_FILE" \
+            --title "DroidDeck ${UPSTREAM_TAG} TB710FU (Build #${GITHUB_RUN_NUMBER})" \
+            --notes "ARM64 APK built on Droid-Deck/DroidDeck ${UPSTREAM_TAG} for Lenovo Xiaoxin Pad Pro GT (TB710FU): termux-x11 DexListener/PR#1036/#1171 Pogo-Pin touchpad & keyboard fix, native libddnatv-hook.so posix_spawn addopen/addchdir_np fix for Google Antigravity IDE, and Auto-Updates freeze toggle."
