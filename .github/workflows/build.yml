@@ -128,7 +128,7 @@ jobs:
           fi
 
           python3 - "upstream-release/${APK_NAME}" upstream << 'PYEOF'
-          import os, shutil, sys, zipfile
+          import json, os, shutil, struct, sys, zipfile
           from pathlib import Path
 
           apk_path = Path(sys.argv[1]).resolve()
@@ -196,7 +196,77 @@ jobs:
               if not req.is_file():
                   raise RuntimeError(f"Missing runtime file from upstream APK: {req}")
 
-          print(f"[extract] OK: {n_assets} assets, {n_prep} prepared, {len(libs)} jniLibs ({', '.join(sorted(libs))})")
+          def _uleb128(data, pos):
+              val = shift = 0
+              while True:
+                  b = data[pos]; pos += 1
+                  val |= (b & 0x7f) << shift
+                  if (b & 0x80) == 0:
+                      return val, pos
+                  shift += 7
+
+          def _enc_val(data, pos, strings):
+              b = data[pos]; pos += 1
+              vtype, varg = b & 0x1f, b >> 5
+              sz = varg + 1
+              if vtype == 0x00: return data[pos], pos + 1
+              if vtype in (0x02, 0x04, 0x06): return int.from_bytes(data[pos:pos+sz], "little", signed=True), pos + sz
+              if vtype == 0x03: return int.from_bytes(data[pos:pos+sz], "little", signed=False), pos + sz
+              if vtype in (0x10, 0x11): return 0, pos + sz
+              if vtype == 0x17: return strings[int.from_bytes(data[pos:pos+sz], "little", signed=False)], pos + sz
+              if vtype == 0x1f: return bool(varg), pos
+              if vtype == 0x1e: return None, pos
+              raise ValueError(f"Unsupported DEX value type 0x{vtype:x}")
+
+          def _read_buildconfig(dex):
+              ss, so, ts, to, _, _, fs, fo, _, _, cs, co = struct.unpack_from("<12I", dex, 56)
+              strings = []
+              for i in range(ss):
+                  off, = struct.unpack_from("<I", dex, so + i * 4)
+                  _, pos = _uleb128(dex, off)
+                  strings.append(dex[pos:dex.index(b"\x00", pos)].decode("utf-8", errors="replace"))
+              types = [strings[struct.unpack_from("<I", dex, to + i * 4)[0]] for i in range(ts)]
+              for i in range(cs):
+                  ci, _, _, _, _, _, cdo, svo = struct.unpack_from("<8I", dex, co + i * 32)
+                  if types[ci] != "Lcom/droiddeck/launcher/BuildConfig;" or cdo == 0 or svo == 0:
+                      continue
+                  pos = cdo
+                  sfc, pos = _uleb128(dex, pos)
+                  _, pos = _uleb128(dex, pos); _, pos = _uleb128(dex, pos); _, pos = _uleb128(dex, pos)
+                  fidx, names = 0, []
+                  for _ in range(sfc):
+                      d, pos = _uleb128(dex, pos); _, pos = _uleb128(dex, pos)
+                      fidx += d
+                      _, _, ni = struct.unpack_from("<HHI", dex, fo + fidx * 8)
+                      names.append(strings[ni])
+                  vpos = svo
+                  vc, vpos = _uleb128(dex, vpos)
+                  out = {}
+                  for j in range(min(vc, len(names))):
+                      out[names[j]], vpos = _enc_val(dex, vpos, strings)
+                  return out
+              return None
+
+          bc = None
+          with zipfile.ZipFile(apk_path, "r") as zf:
+              for dname in sorted(n for n in zf.namelist() if n.startswith("classes") and n.endswith(".dex")):
+                  bc = _read_buildconfig(zf.read(dname))
+                  if bc:
+                      break
+          if not bc:
+              raise RuntimeError("Could not locate BuildConfig in upstream APK DEX")
+          pack_names = ("proot", "directaudio", "tracking", "xbox", "comet", "butler", "powervr", "ubisoft", "rockstar", "dirt", "epic")
+          pins = {}
+          for pname in pack_names:
+              sha = str(bc.get(f"PACK_{pname.upper()}_SHA256", "") or "")
+              sz = int(bc.get(f"PACK_{pname.upper()}_SIZE", 0) or 0)
+              if len(sha) != 64:
+                  raise RuntimeError(f"Missing PACK_{pname.upper()}_SHA256 in upstream APK BuildConfig")
+              pins[pname] = {"sha256": sha, "size": sz}
+          pins_path = repo_root / "app/build/pack-pins.json"
+          pins_path.parent.mkdir(parents=True, exist_ok=True)
+          pins_path.write_text(json.dumps(pins, indent=2), encoding="utf-8")
+          print(f"[extract] OK: {n_assets} assets, {n_prep} prepared, {len(libs)} jniLibs ({', '.join(sorted(libs))}), {len(pins)} add-on pack pins")
           PYEOF
 
       - name: Apply TB710FU overlay patches (Touchpad/Keyboard, Antigravity posix_spawn, Auto-Updates freeze)
@@ -235,9 +305,14 @@ jobs:
           replace_once(
               gradle,
               '        if (ciBuild && !unitTestsOnly) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")',
+              '        def packPinsFile = file(\'build/pack-pins.json\')\n'
+              '        def packPins = packPinsFile.isFile() ? new groovy.json.JsonSlurper().parse(packPinsFile) : [:]\n'
+              '        if (packPins[name]?.sha256) {\n'
+              '            return [(name): [sha256: packPins[name].sha256.toString(), size: (packPins[name].size ?: 0L) as long]]\n'
+              '        }\n'
               '        def allowMissingPacks = (project.findProperty(\'allowMissingPacks\') ?: \'true\').toString().toBoolean()\n'
               '        if (ciBuild && !unitTestsOnly && !allowMissingPacks) throw new GradleException("Add-on pack ${pack} is missing: run tools/packs/build.sh app/build/packs")',
-              "app/build.gradle: guard missing add-on packs in overlay CI",
+              "app/build.gradle: load official add-on pack SHA256/size pins from pack-pins.json",
           )
           replace_once(
               gradle,
