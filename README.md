@@ -1,0 +1,1 @@
+# DoliaKiril-lenovo-desktop-tb710fu
