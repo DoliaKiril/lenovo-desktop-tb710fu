@@ -129,7 +129,6 @@ jobs:
 
           python3 - "upstream-release/${APK_NAME}" upstream << 'PYEOF'
           import os, shutil, sys, zipfile
-          import textwrap
           from pathlib import Path
 
           apk_path = Path(sys.argv[1]).resolve()
@@ -893,11 +892,9 @@ jobs:
           )
           replace_once(
               repo / "app/src/main/java/com/droiddeck/launcher/session/ComponentUpdater.kt",
+              "    fun ensure(context: Context, force: Boolean): List<String> = synchronized(lock) {\n",
               "    fun ensure(context: Context, force: Boolean): List<String> = synchronized(lock) {\n"
-              "        if (SessionState.running || SessionSnapshots.any(context)) return emptyList()",
-              "    fun ensure(context: Context, force: Boolean): List<String> = synchronized(lock) {\n"
-              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(context)) return emptyList()\n"
-              "        if (SessionState.running || SessionSnapshots.any(context)) return emptyList()",
+              "        if (com.droiddeck.launcher.update.AutoUpdateFreeze.isFrozen(context)) return emptyList()\n",
               "ComponentUpdater.kt: block component auto-updates when frozen",
           )
           replace_once(
