@@ -149,10 +149,9 @@ jobs:
               "libvirgl_test_server.so",
               "libdroiddeckstores.so",
           }
-          TRACKED_DRIVERS = {"adrenotools-turnip25.1.0.tzst"}
-
           assets_root = repo_root / "app/src/main/assets"
           prepared_assets = repo_root / "app/build/prepared-assets"
+          innoextract_root = repo_root / "tools/linuxfs/innoextract"
           jni_arm64 = repo_root / "app/src/main/jniLibs/arm64-v8a"
 
           def write_member(zf, info, dest: Path):
@@ -174,12 +173,14 @@ jobs:
                       n_prep += 1
                   elif name.startswith("assets/graphics_driver/") and name.endswith(".tzst"):
                       base = os.path.basename(name)
-                      if base not in TRACKED_DRIVERS:
+                      if not (assets_root / "graphics_driver" / base).exists():
                           write_member(zf, info, prepared_assets / "graphics_driver" / base)
                           n_prep += 1
                   elif name.startswith(ASSET_SUBTREES):
-                      write_member(zf, info, assets_root / name.removeprefix("assets/"))
-                      n_assets += 1
+                      rel = name.removeprefix("assets/")
+                      if not (innoextract_root / rel).exists():
+                          write_member(zf, info, assets_root / rel)
+                          n_assets += 1
                   elif name.startswith("lib/arm64-v8a/") and name.endswith(".so"):
                       lib_name = os.path.basename(name)
                       if lib_name in PREBUILT_JNI_LIBS:
@@ -244,6 +245,13 @@ jobs:
               "    def runVerifyRuntime = (project.findProperty('verifyRuntimeInputs') ?: 'false').toString().toBoolean()\n"
               "    if (runVerifyRuntime && task.name in ['packageDebug', 'packageRelease']) task.dependsOn(verifyRuntimeInputs)",
               "app/build.gradle: gate verifyRuntimeInputs",
+          )
+          replace_once(
+              gradle,
+              "def stageRuntimeAssets = tasks.register('stageRuntimeAssets', Sync) {\n",
+              "def stageRuntimeAssets = tasks.register('stageRuntimeAssets', Sync) {\n"
+              "    duplicatesStrategy = DuplicatesStrategy.EXCLUDE\n",
+              "app/build.gradle: exclude duplicate entries in stageRuntimeAssets",
           )
 
           escaped_name = xml_escape(app_name)
