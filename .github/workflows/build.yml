@@ -305,7 +305,7 @@ jobs:
           replace_once(
               gradle,
               '        versionCode 21',
-              '        versionCode 23',
+              '        versionCode 24',
               "app/build.gradle: bump versionCode for in-place update",
           )
           replace_once(
@@ -457,6 +457,7 @@ jobs:
           import java.util.Locale
           import java.util.concurrent.ConcurrentHashMap
           import kotlin.math.abs
+          import kotlin.math.hypot
 
           /**
            * Lenovo Xiaoxin Pad Pro GT (TB710FU / KB710U) Pogo-Pin touchpad handler.
@@ -468,10 +469,10 @@ jobs:
            * - Implements DexListener state machine:
            *   * ACTION_HOVER_MOVE -> cursor move
            *   * ACTION_DOWN / ACTION_UP (buttonState == 0) -> 1-finger tap-to-click (LMB)
-           *   * ACTION_MOVE while tap/drag (0x4000000) -> tap-and-drag
+           *   * Double-tap + hold + move (within 550ms) -> tap-and-drag (LMB held, never scrolls)
            *   * ACTION_BUTTON_PRESS / RELEASE -> physical clicks & 2-finger tap (RMB)
-           *   * CLASSIFICATION_TWO_FINGER_SWIPE / flag 0x14000000 -> 2D smooth scroll
-           *   * CLASSIFICATION_PINCH -> safe Ctrl + Wheel zoom fallback
+           *   * CLASSIFICATION_TWO_FINGER_SWIPE / flag 0x14000000 / ZUI unclassified swipe -> 2D smooth scroll (0.7x horizontal)
+           *   * CLASSIFICATION_PINCH (multiplicative AXIS_GESTURE_PINCH_SCALE_FACTOR + 2-pointer span fallback) -> Ctrl + Wheel zoom
            *   * ACTION_SCROLL -> 2D AXIS_VSCROLL + AXIS_HSCROLL
            */
           object Tb710TouchpadHelper {
@@ -480,7 +481,9 @@ jobs:
               private const val FLAG_DEX_SCROLL = 0x14000000
               private const val FLAG_DEX_DRAG = 0x04000000
               private const val AXIS_GESTURE_PINCH_SCALE_FACTOR = 52
-              private const val PINCH_STEP_THRESHOLD = 0.08f
+              private const val HORIZONTAL_SCROLL_SCALE = 0.7f
+              private const val PINCH_STEP_RATIO = 1.10f
+              private const val DOUBLE_TAP_DRAG_WINDOW_MS = 550L
 
               private val seenTouchpadDeviceIds = ConcurrentHashMap.newKeySet<Int>()
 
@@ -521,6 +524,7 @@ jobs:
               class DexTouchpadState {
                   private var savedButtonState = 0
                   private var pendingTap = false
+                  private var secondTapCandidate = false
                   private var downX = 0f
                   private var downY = 0f
                   private var downTime = 0L
@@ -530,7 +534,8 @@ jobs:
                   private var lastScrollX = 0f
                   private var lastScrollY = 0f
                   private var pinching = false
-                  private var lastPinchScale = 1f
+                  private var pinchAccum = 1f
+                  private var lastPinchSpan = 0f
 
                   private fun hasFlags(e: MotionEvent, flags: Int): Boolean = (e.flags and flags) == flags
 
@@ -544,10 +549,28 @@ jobs:
                       Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                           e.classification == CLASSIFICATION_PINCH
 
+                  private fun pointerSpan(e: MotionEvent): Float {
+                      if (e.pointerCount < 2) return 0f
+                      return hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0))
+                  }
+
+                  private fun emitPinchFromAccum(onZoomSteps: (steps: Int) -> Unit) {
+                      while (pinchAccum >= PINCH_STEP_RATIO) {
+                          onZoomSteps(-1)
+                          pinchAccum /= PINCH_STEP_RATIO
+                      }
+                      val inv = 1f / PINCH_STEP_RATIO
+                      while (pinchAccum <= inv) {
+                          onZoomSteps(1)
+                          pinchAccum *= PINCH_STEP_RATIO
+                      }
+                  }
+
                   private fun syncButtons(
                       e: MotionEvent,
                       onButton: (btn: Int, down: Boolean) -> Unit,
                   ): Boolean {
+                      val prev = savedButtonState
                       val current = e.buttonState
                       var handled = false
                       val mapping = arrayOf(
@@ -557,8 +580,12 @@ jobs:
                       )
                       for (pair in mapping) {
                           val mask = pair[0]
-                          if ((savedButtonState and mask) != (current and mask)) {
-                              onButton(pair[1], (current and mask) != 0)
+                          if ((prev and mask) != (current and mask)) {
+                              val pressed = (current and mask) != 0
+                              onButton(pair[1], pressed)
+                              if (mask == MotionEvent.BUTTON_PRIMARY && !pressed) {
+                                  lastTapUpTime = e.eventTime
+                              }
                               handled = true
                           }
                       }
@@ -577,16 +604,20 @@ jobs:
                           onScrollEnd()
                       }
                       pendingTap = false
+                      secondTapCandidate = false
                       dragging = false
                       scrolling = false
                       pinching = false
-                      lastPinchScale = 1f
+                      pinchAccum = 1f
+                      lastPinchSpan = 0f
                   }
 
                   /**
                    * Handles a SOURCE_MOUSE + TOOL_TYPE_FINGER event using termux-x11's DexListener logic,
-                   * with deferred tap-to-click so Android 16 / ZUI late-classified 2-finger scrolls never
-                   * accidentally press LMB or jerk the cursor.
+                   * tuned for Lenovo TB710FU (Android 16 ZUI):
+                   * - 1-finger tap & double-tap-and-drag (550ms window) never trigger scroll
+                   * - 2-finger 2D scroll with 0.7x horizontal dampening
+                   * - Multiplicative pinch-to-zoom (AXIS_GESTURE_PINCH_SCALE_FACTOR + 2-pointer span fallback)
                    */
                   fun onTouchpadEvent(
                       e: MotionEvent,
@@ -597,8 +628,8 @@ jobs:
                       onWheel: (steps: Int, horizontal: Boolean) -> Unit,
                       onZoomSteps: (steps: Int) -> Unit,
                   ): Boolean {
-                      // 1. Pinch-to-zoom -> safe Ctrl + Wheel fallback (may start on ACTION_MOVE)
-                      if (isPinchEvent(e)) {
+                      // 1. Pinch-to-zoom -> Ctrl + Wheel zoom (API 34+ multiplicative scale factor + 2-pointer span fallback)
+                      if (isPinchEvent(e) || (pinching && e.pointerCount >= 2)) {
                           if (dragging) {
                               dragging = false
                               onButton(PointerGestures.BTN_LEFT, false)
@@ -608,30 +639,56 @@ jobs:
                               onScrollEnd()
                           }
                           pendingTap = false
+                          secondTapCandidate = false
                           when (e.actionMasked) {
-                              MotionEvent.ACTION_DOWN -> {
+                              MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                                   pinching = true
-                                  lastPinchScale = pinchScale(e)
+                                  pinchAccum = 1f
+                                  lastPinchSpan = pointerSpan(e)
                               }
                               MotionEvent.ACTION_MOVE -> {
-                                  val current = pinchScale(e)
                                   if (!pinching) {
                                       pinching = true
-                                      lastPinchScale = current
-                                  } else {
-                                      val delta = current - lastPinchScale
-                                      val steps = (delta / PINCH_STEP_THRESHOLD).toInt()
-                                      if (steps != 0) {
-                                          onZoomSteps(-steps)
-                                          lastPinchScale += steps * PINCH_STEP_THRESHOLD
+                                      pinchAccum = 1f
+                                      lastPinchSpan = pointerSpan(e)
+                                  }
+                                  val factor = e.getAxisValue(AXIS_GESTURE_PINCH_SCALE_FACTOR)
+                                  if (factor > 0.01f && abs(factor - 1f) > 0.0005f) {
+                                      pinchAccum *= factor
+                                      emitPinchFromAccum(onZoomSteps)
+                                  } else if (e.pointerCount >= 2) {
+                                      val span = pointerSpan(e)
+                                      if (lastPinchSpan > 1f && span > 1f) {
+                                          pinchAccum *= (span / lastPinchSpan)
+                                          emitPinchFromAccum(onZoomSteps)
                                       }
+                                      lastPinchSpan = span
                                   }
                               }
-                              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                              MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                                   pinching = false
-                                  lastPinchScale = 1f
+                                  pinchAccum = 1f
+                                  lastPinchSpan = 0f
                               }
                           }
+                          return true
+                      }
+
+                      // 2. Unclassified 2-pointer pinch on SOURCE_MOUSE + TOOL_TYPE_FINGER
+                      if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN && e.pointerCount >= 2 && !isScrollingEvent(e)) {
+                          pendingTap = false
+                          secondTapCandidate = false
+                          if (dragging) {
+                              dragging = false
+                              onButton(PointerGestures.BTN_LEFT, false)
+                          }
+                          if (scrolling) {
+                              scrolling = false
+                              onScrollEnd()
+                          }
+                          pinching = true
+                          pinchAccum = 1f
+                          lastPinchSpan = pointerSpan(e)
                           return true
                       }
 
@@ -642,6 +699,7 @@ jobs:
                           }
                           MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
                               pendingTap = false
+                              secondTapCandidate = false
                               dragging = false
                               onMove(e.x, e.y)
                               syncButtons(e, onButton)
@@ -649,28 +707,34 @@ jobs:
                           }
                           MotionEvent.ACTION_SCROLL -> {
                               pendingTap = false
+                              secondTapCandidate = false
                               val v = e.getAxisValue(MotionEvent.AXIS_VSCROLL)
                               val h = e.getAxisValue(MotionEvent.AXIS_HSCROLL)
                               if (v != 0f) onWheel(-Math.round(v), false)
-                              if (h != 0f) onWheel(Math.round(h), true)
+                              if (h != 0f) {
+                                  val scaledH = Math.round(h * HORIZONTAL_SCROLL_SCALE)
+                                  if (scaledH != 0) onWheel(scaledH, true)
+                              }
                               return true
                           }
                           MotionEvent.ACTION_DOWN -> {
                               val btnHandled = syncButtons(e, onButton)
                               if (isScrollingEvent(e)) {
                                   pendingTap = false
+                                  secondTapCandidate = false
                                   scrolling = true
                                   lastScrollX = e.x
                                   lastScrollY = e.y
                               } else if (hasFlags(e, FLAG_DEX_DRAG)) {
                                   pendingTap = false
+                                  secondTapCandidate = false
                                   onMove(e.x, e.y)
                                   dragging = true
                                   onButton(PointerGestures.BTN_LEFT, true)
                               } else if (!btnHandled && savedButtonState == 0) {
-                                  // Defer LMB press until ACTION_UP so late-classified 2-finger
-                                  // swipes on Android 16 / Lenovo ZUI never start a drag.
                                   pendingTap = true
+                                  secondTapCandidate = (e.pointerCount == 1) &&
+                                      (e.eventTime - lastTapUpTime in 1L..DOUBLE_TAP_DRAG_WINDOW_MS)
                                   downX = e.x
                                   downY = e.y
                                   downTime = e.eventTime
@@ -680,6 +744,7 @@ jobs:
                           MotionEvent.ACTION_MOVE -> {
                               if (isScrollingEvent(e)) {
                                   pendingTap = false
+                                  secondTapCandidate = false
                                   if (dragging) {
                                       dragging = false
                                       onButton(PointerGestures.BTN_LEFT, false)
@@ -694,20 +759,20 @@ jobs:
                                       lastScrollX = e.x
                                       lastScrollY = e.y
                                       if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
-                                          onScroll(dx, dy)
+                                          onScroll(dx * HORIZONTAL_SCROLL_SCALE, dy)
                                       }
                                   }
                               } else if (scrolling) {
-                                  // Stay in scroll mode until ACTION_UP even if a frame drops classification
                                   val dx = lastScrollX - e.x
                                   val dy = lastScrollY - e.y
                                   lastScrollX = e.x
                                   lastScrollY = e.y
                                   if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
-                                      onScroll(dx, dy)
+                                      onScroll(dx * HORIZONTAL_SCROLL_SCALE, dy)
                                   }
                               } else if (hasFlags(e, FLAG_DEX_DRAG)) {
                                   pendingTap = false
+                                  secondTapCandidate = false
                                   if (!dragging) {
                                       dragging = true
                                       onButton(PointerGestures.BTN_LEFT, true)
@@ -715,25 +780,23 @@ jobs:
                                   onMove(e.x, e.y)
                               } else if (dragging || savedButtonState != 0) {
                                   onMove(e.x, e.y)
-                              } else if (pendingTap && (abs(e.x - downX) > 6f || abs(e.y - downY) > 6f)) {
-                                  // On Lenovo TB710FU (Android 16 ZUI), 1-finger cursor motion is always
-                                  // ACTION_HOVER_MOVE, while 2-finger swipes often arrive as ACTION_DOWN ->
-                                  // ACTION_MOVE with buttonState == 0 and CLASSIFICATION_NONE. Treat movement
-                                  // as double-tap-and-drag only right after a tap; otherwise start 2D scroll!
+                              } else if (pendingTap && secondTapCandidate && (abs(e.x - downX) > 4f || abs(e.y - downY) > 4f)) {
+                                  // Double-tap-and-drag: hold LMB and drag (never scroll)
                                   pendingTap = false
-                                  if (downTime - lastTapUpTime in 1L..280L) {
-                                      dragging = true
-                                      onButton(PointerGestures.BTN_LEFT, true)
-                                      onMove(e.x, e.y)
-                                  } else {
-                                      scrolling = true
-                                      val dx = downX - e.x
-                                      val dy = downY - e.y
-                                      lastScrollX = e.x
-                                      lastScrollY = e.y
-                                      if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
-                                          onScroll(dx, dy)
-                                      }
+                                  secondTapCandidate = false
+                                  dragging = true
+                                  onButton(PointerGestures.BTN_LEFT, true)
+                                  onMove(e.x, e.y)
+                              } else if (pendingTap && !secondTapCandidate && (abs(e.x - downX) > 6f || abs(e.y - downY) > 6f)) {
+                                  // Unclassified ZUI 2-finger swipe -> smooth 2D scroll
+                                  pendingTap = false
+                                  scrolling = true
+                                  val dx = downX - e.x
+                                  val dy = downY - e.y
+                                  lastScrollX = e.x
+                                  lastScrollY = e.y
+                                  if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
+                                      onScroll(dx * HORIZONTAL_SCROLL_SCALE, dy)
                                   }
                               }
                               return true
@@ -742,20 +805,24 @@ jobs:
                               val btnHandled = syncButtons(e, onButton)
                               if (pinching) {
                                   pinching = false
-                                  lastPinchScale = 1f
+                                  pinchAccum = 1f
+                                  lastPinchSpan = 0f
                               } else if (scrolling) {
                                   scrolling = false
                                   onScrollEnd()
                               } else if (dragging) {
                                   dragging = false
                                   onButton(PointerGestures.BTN_LEFT, false)
+                                  lastTapUpTime = 0L
                               } else if (!btnHandled && pendingTap) {
+                                  val wasSecondTap = secondTapCandidate
                                   pendingTap = false
+                                  secondTapCandidate = false
                                   if (e.eventTime - downTime <= 450L && abs(e.x - downX) <= 24f && abs(e.y - downY) <= 24f) {
                                       onMove(e.x, e.y)
                                       onButton(PointerGestures.BTN_LEFT, true)
                                       onButton(PointerGestures.BTN_LEFT, false)
-                                      lastTapUpTime = e.eventTime
+                                      lastTapUpTime = if (wasSecondTap) 0L else e.eventTime
                                   }
                               }
                               return true
@@ -766,11 +833,6 @@ jobs:
                           }
                           else -> return false
                       }
-                  }
-
-                  private fun pinchScale(e: MotionEvent): Float {
-                      val v = e.getAxisValue(AXIS_GESTURE_PINCH_SCALE_FACTOR)
-                      return if (v > 0.01f) v else 1f
                   }
               }
           }
