@@ -305,7 +305,7 @@ jobs:
           replace_once(
               gradle,
               '        versionCode 21',
-              '        versionCode 22',
+              '        versionCode 23',
               "app/build.gradle: bump versionCode for in-place update",
           )
           replace_once(
@@ -350,6 +350,13 @@ jobs:
           replace_once(manifest, '<action android:name="com.droiddeck.launcher.XR" />', '<action android:name="${applicationId}.XR" />', "Manifest: XR action")
           replace_once(manifest, '<action android:name="com.droiddeck.launcher.LAUNCH_GAME" />', '<action android:name="${applicationId}.LAUNCH_GAME" />', "Manifest: LAUNCH_GAME action")
           replace_once(manifest, '<action android:name="com.droiddeck.shortcuts.RELAY" />', '<action android:name="${applicationId}.shortcuts.RELAY" />', "Manifest: shortcuts relay action")
+          replace_once(
+              manifest,
+              '        <package android:name="cn.nubia.gamelauncher" />',
+              '        <package android:name="cn.nubia.gamelauncher" />\n'
+              '        <package android:name="${applicationId}.shortcuts" />',
+              "Manifest: add shortcuts companion package visibility",
+          )
 
           shortcuts_gradle = repo / "shortcuts/build.gradle"
           if shortcuts_gradle.is_file():
@@ -359,17 +366,52 @@ jobs:
                   f"        applicationId (rootProject.findProperty('shortcutsAppId') ?: '{app_id}.shortcuts')",
                   "shortcuts/build.gradle: parameterize shortcuts applicationId",
               )
+              replace_once(
+                  shortcuts_gradle,
+                  "        versionCode 3\n        versionName '3'",
+                  "        versionCode 4\n        versionName '4'",
+                  "shortcuts/build.gradle: bump versionCode to 4",
+              )
           relay_java = repo / "shortcuts/src/protocol/java/com/droiddeck/shortcuts/Relay.java"
           if relay_java.is_file():
               replace_once(
                   relay_java,
                   '    public static final String PACKAGE = "com.droiddeck.shortcuts";\n'
                   '    public static final String SERVICE = PACKAGE + ".ShortcutsService";\n'
-                  '    public static final String ACTION = "com.droiddeck.shortcuts.RELAY";',
+                  '    public static final String ACTION = "com.droiddeck.shortcuts.RELAY";\n'
+                  '    public static final String DESCRIPTOR = "com.droiddeck.shortcuts.Relay";\n'
+                  '    public static final int VERSION = 3;',
                   f'    public static final String PACKAGE = "{app_id}.shortcuts";\n'
                   '    public static final String SERVICE = "com.droiddeck.shortcuts.ShortcutsService";\n'
-                  f'    public static final String ACTION = "{app_id}.shortcuts.RELAY";',
-                  "Relay.java: match parameterized shortcuts PACKAGE/SERVICE/ACTION",
+                  f'    public static final String ACTION = "{app_id}.shortcuts.RELAY";\n'
+                  '    public static final String DESCRIPTOR = "com.droiddeck.shortcuts.Relay";\n'
+                  '    public static final int VERSION = 4;',
+                  "Relay.java: match parameterized shortcuts PACKAGE/SERVICE/ACTION/VERSION",
+              )
+          shortcuts_svc = repo / "shortcuts/src/main/java/com/droiddeck/shortcuts/ShortcutsService.java"
+          if shortcuts_svc.is_file():
+              replace_once(
+                  shortcuts_svc,
+                  "    @Override\n"
+                  "    protected boolean onKeyEvent(KeyEvent event) {\n"
+                  "        boolean taken = false;",
+                  "    @Override\n"
+                  "    protected boolean onKeyEvent(KeyEvent event) {\n"
+                  "        boolean anyConnected = false;\n"
+                  "        for (Link link : links) { if (link.binder != null) { anyConnected = true; break; } }\n"
+                  "        if (!anyConnected) bindAll();\n"
+                  "        boolean taken = false;",
+                  "ShortcutsService.java: auto-rebind relay when key arrives while unbound",
+              )
+          shortcuts_relay = repo / "app/src/main/java/com/droiddeck/launcher/input/ShortcutsRelay.kt"
+          if shortcuts_relay.is_file():
+              replace_once(
+                  shortcuts_relay,
+                  "    private fun fromKeyboard(event: KeyEvent): Boolean =\n"
+                  "        event.device?.let { !it.isVirtual && it.keyboardType == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC } == true",
+                  "    private fun fromKeyboard(event: KeyEvent): Boolean =\n"
+                  "        event.device?.let { !it.isVirtual } ?: true",
+                  "ShortcutsRelay.kt: accept Win/Alt+Tab from non-alphabetic Pogo HID interfaces",
               )
           shortcuts_manifest = repo / "shortcuts/src/main/AndroidManifest.xml"
           if shortcuts_manifest.is_file():
@@ -482,6 +524,7 @@ jobs:
                   private var downX = 0f
                   private var downY = 0f
                   private var downTime = 0L
+                  private var lastTapUpTime = 0L
                   private var dragging = false
                   private var scrolling = false
                   private var lastScrollX = 0f
@@ -672,9 +715,26 @@ jobs:
                                   onMove(e.x, e.y)
                               } else if (dragging || savedButtonState != 0) {
                                   onMove(e.x, e.y)
-                              } else if (pendingTap && (abs(e.x - downX) > 24f || abs(e.y - downY) > 24f)) {
-                                  // Moved too far without button or drag flag: likely an unclassified swipe, not a tap
+                              } else if (pendingTap && (abs(e.x - downX) > 6f || abs(e.y - downY) > 6f)) {
+                                  // On Lenovo TB710FU (Android 16 ZUI), 1-finger cursor motion is always
+                                  // ACTION_HOVER_MOVE, while 2-finger swipes often arrive as ACTION_DOWN ->
+                                  // ACTION_MOVE with buttonState == 0 and CLASSIFICATION_NONE. Treat movement
+                                  // as double-tap-and-drag only right after a tap; otherwise start 2D scroll!
                                   pendingTap = false
+                                  if (downTime - lastTapUpTime in 1L..280L) {
+                                      dragging = true
+                                      onButton(PointerGestures.BTN_LEFT, true)
+                                      onMove(e.x, e.y)
+                                  } else {
+                                      scrolling = true
+                                      val dx = downX - e.x
+                                      val dy = downY - e.y
+                                      lastScrollX = e.x
+                                      lastScrollY = e.y
+                                      if (abs(dx) > 0.25f || abs(dy) > 0.25f) {
+                                          onScroll(dx, dy)
+                                      }
+                                  }
                               }
                               return true
                           }
@@ -695,6 +755,7 @@ jobs:
                                       onMove(e.x, e.y)
                                       onButton(PointerGestures.BTN_LEFT, true)
                                       onButton(PointerGestures.BTN_LEFT, false)
+                                      lastTapUpTime = e.eventTime
                                   }
                               }
                               return true
