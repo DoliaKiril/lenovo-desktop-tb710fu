@@ -699,6 +699,21 @@ jobs:
               "posix_shm.c: rewrite guest paths in addopen + add addchdir_np",
           )
 
+          # GCC 15+ treats char[8] = "CXGOSYS1" as -Werror=unterminated-string-initialization
+          gosys_c = repo / "tools/nativeguest/gosys/gosys.c"
+          replace_once(
+              gosys_c,
+              '.magic = "CXGOSYS1"',
+              ".magic = {'C','X','G','O','S','Y','S','1'}",
+              "gosys.c: GCC 15 char[8] magic header fix",
+          )
+          replace_once(
+              gosys_c,
+              '.magic = "CXGOEND1"',
+              ".magic = {'C','X','G','O','E','N','D','1'}",
+              "gosys.c: GCC 15 char[8] magic trailer fix",
+          )
+
           # ------------------------------------------------------------------
           # 4. Feature #1: Auto-Updates freeze toggle (ON by default for first
           #    setup/drivers, OFF freezes app/components/runtime/desktop/FEX/
@@ -1004,5 +1019,6 @@ jobs:
           APK_FILE=$(ls dist/DroidDeck-*.apk | head -1)
           SHA_FILE="${APK_FILE}.sha256"
           gh release create "$TAG" "$APK_FILE" "$SHA_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "DroidDeck ${UPSTREAM_TAG} TB710FU (Build #${GITHUB_RUN_NUMBER})" \
             --notes "ARM64 APK built on Droid-Deck/DroidDeck ${UPSTREAM_TAG} for Lenovo Xiaoxin Pad Pro GT (TB710FU): termux-x11 DexListener/PR#1036/#1171 Pogo-Pin touchpad & keyboard fix, native libddnatv-hook.so posix_spawn addopen/addchdir_np fix for Google Antigravity IDE, and Auto-Updates freeze toggle."
